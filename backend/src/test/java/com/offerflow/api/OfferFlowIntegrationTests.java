@@ -1,10 +1,15 @@
 package com.offerflow.api;
 
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -18,6 +23,7 @@ import com.offerflow.api.interview.InterviewResult;
 import com.offerflow.api.user.User;
 import com.offerflow.api.user.UserRepository;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Map;
@@ -38,7 +44,9 @@ import org.springframework.test.web.servlet.request.RequestPostProcessor;
         "spring.datasource.password=",
         "spring.datasource.driver-class-name=org.h2.Driver",
         "spring.jpa.hibernate.ddl-auto=create-drop",
-        "spring.flyway.enabled=false"
+        "spring.flyway.enabled=false",
+        "app.ai.provider=mock",
+        "app.ai.rate-limit-per-minute=10"
 })
 @AutoConfigureMockMvc
 class OfferFlowIntegrationTests {
@@ -114,6 +122,30 @@ class OfferFlowIntegrationTests {
                     return request;
                 }))
                 .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void unauthorizedApiResponsesAreJsonWithoutBrowserBasicChallenge() throws Exception {
+        createUser("no-challenge-user");
+
+        mvc.perform(get("/api/applications"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().doesNotExist("WWW-Authenticate"))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.message", is("Authentication required")));
+
+        mvc.perform(get("/api/applications").with(auth("missing-user")))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().doesNotExist("WWW-Authenticate"));
+    }
+
+    @Test
+    void unicodeUsernameCanAuthenticateWithUtf8BasicCredentials() throws Exception {
+        createUser("测试用户");
+
+        mvc.perform(get("/api/auth/me").with(auth("测试用户")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.username", is("测试用户")));
     }
 
     @Test
@@ -441,6 +473,232 @@ class OfferFlowIntegrationTests {
                 .andExpect(jsonPath("$.byStatus.SAVED", is(0)))
                 .andExpect(jsonPath("$.byStatus.OFFER", is(0)))
                 .andExpect(jsonPath("$.offerConversionRate", is(0.0)));
+    }
+
+    @Test
+    void deletingApplicationRefreshesListAndDashboardCounts() throws Exception {
+        User owner = createUser("delete-dashboard-user");
+        JobApplication application = saveApplication(owner, "Delete Co", "Engineer", ApplicationStatus.INTERVIEWING);
+        saveApplication(owner, "Keep Co", "Engineer", ApplicationStatus.OFFER);
+
+        mvc.perform(get("/api/dashboard").with(auth("delete-dashboard-user")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total", is(2)))
+                .andExpect(jsonPath("$.byStatus.INTERVIEWING", is(1)))
+                .andExpect(jsonPath("$.byStatus.OFFER", is(1)))
+                .andExpect(jsonPath("$.offerConversionRate", is(50.0)));
+
+        mvc.perform(delete("/api/applications/{id}", application.getId()).with(auth("delete-dashboard-user")))
+                .andExpect(status().isNoContent());
+
+        org.junit.jupiter.api.Assertions.assertFalse(applications.existsById(application.getId()));
+        mvc.perform(get("/api/applications").with(auth("delete-dashboard-user")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements", is(1)))
+                .andExpect(jsonPath("$.content.length()", is(1)))
+                .andExpect(jsonPath("$.content[0].company", is("Keep Co")));
+        mvc.perform(get("/api/dashboard").with(auth("delete-dashboard-user")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total", is(1)))
+                .andExpect(jsonPath("$.byStatus.INTERVIEWING", is(0)))
+                .andExpect(jsonPath("$.byStatus.OFFER", is(1)))
+                .andExpect(jsonPath("$.offerConversionRate", is(100.0)));
+    }
+
+    @Test
+    void applicationSearchMatchesCityAndSourceAndEscapesLikeWildcards() throws Exception {
+        User owner = createUser("search-owner");
+        saveApplication(owner, "Acme Systems", "Engineer", ApplicationStatus.APPLIED);
+        applications.save(new JobApplication(owner.getId(), "100% Co", "Analyst", "Shenzhen",
+                "Campus Talk", ApplicationStatus.APPLIED, LocalDate.now(), null, null, ""));
+
+        mvc.perform(get("/api/applications").with(auth("search-owner")).param("keyword", "shenzhen"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements", is(1)))
+                .andExpect(jsonPath("$.content[0].company", is("100% Co")));
+
+        mvc.perform(get("/api/applications").with(auth("search-owner")).param("keyword", "campus"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements", is(1)))
+                .andExpect(jsonPath("$.content[0].company", is("100% Co")));
+
+        mvc.perform(get("/api/applications").with(auth("search-owner")).param("keyword", "%"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements", is(1)))
+                .andExpect(jsonPath("$.content[0].company", is("100% Co")));
+    }
+
+    @Test
+    void oversizedPageSizeIsCappedByServerConfiguration() throws Exception {
+        User owner = createUser("page-cap-owner");
+        saveApplication(owner, "A", "Engineer", ApplicationStatus.APPLIED);
+
+        mvc.perform(get("/api/applications").with(auth("page-cap-owner")).param("size", "1000"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.size", is(100)))
+                .andExpect(jsonPath("$.totalElements", is(1)));
+    }
+
+    @Test
+    void invalidStatusFilterReturnsStructuredBadRequest() throws Exception {
+        createUser("invalid-status-user");
+
+        mvc.perform(get("/api/applications").with(auth("invalid-status-user")).param("status", "BOGUS"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message", is("Invalid value for parameter 'status'")));
+    }
+
+    @Test
+    void malformedJsonReturnsStructuredBadRequest() throws Exception {
+        createUser("malformed-json-user");
+
+        mvc.perform(post("/api/applications").with(auth("malformed-json-user"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"company\":"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message", is("Malformed request body")))
+                .andExpect(jsonPath("$.path", is("/api/applications")));
+    }
+
+    @Test
+    void deletingApplicationAlsoDeletesItsInterviews() throws Exception {
+        createUser("cascade-owner");
+        long applicationId = createApplication("cascade-owner");
+        createInterview("cascade-owner", applicationId);
+
+        mvc.perform(delete("/api/applications/{id}", applicationId).with(auth("cascade-owner")))
+                .andExpect(status().isNoContent());
+
+        org.junit.jupiter.api.Assertions.assertEquals(0, interviews.count());
+        mvc.perform(get("/api/applications/{applicationId}/interviews", applicationId)
+                        .with(auth("cascade-owner")))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void allInterviewsIncludeApplicationInfoAndRespectOwnership() throws Exception {
+        User owner = createUser("overview-owner");
+        User other = createUser("overview-other");
+        JobApplication ownedApplication = saveApplication(owner, "Example Co", "Developer",
+                ApplicationStatus.INTERVIEWING);
+        interviews.save(new Interview(ownedApplication.getId(), 1,
+                LocalDateTime.of(2026, 12, 5, 10, 30), InterviewResult.PASSED, "问题", "复盘"));
+
+        JobApplication otherApplication = applications.save(new JobApplication(other.getId(), "Other Co",
+                "Analyst", "Guangzhou", "Campus", ApplicationStatus.INTERVIEWING,
+                LocalDate.now(), null, null, "other"));
+        interviews.save(new Interview(otherApplication.getId(), 1,
+                LocalDateTime.of(2026, 12, 6, 9, 0), InterviewResult.PENDING, "其他问题", "其他复盘"));
+
+        mvc.perform(get("/api/interviews").with(auth("overview-owner")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()", is(1)))
+                .andExpect(jsonPath("$[0].company", is("Example Co")))
+                .andExpect(jsonPath("$[0].position", is("Developer")))
+                .andExpect(jsonPath("$[0].roundNumber", is(1)))
+                .andExpect(jsonPath("$[0].result", is("PASSED")));
+    }
+
+    @Test
+    void followUpFieldsArePersistedAndReturned() throws Exception {
+        createUser("follow-up-user");
+
+        mvc.perform(post("/api/applications").with(auth("follow-up-user"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"company":"Follow Co","position":"Engineer","status":"APPLIED",
+                                 "nextAction":"联系 HR 确认进度","nextActionAt":"2026-12-01"}
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.nextAction", is("联系 HR 确认进度")))
+                .andExpect(jsonPath("$.nextActionAt", is("2026-12-01")));
+    }
+
+    @Test
+    void calendarExportsFollowUpsAndInterviewsForCurrentUserOnly() throws Exception {
+        User owner = createUser("calendar-owner");
+        User other = createUser("calendar-other");
+        JobApplication application = applications.save(new JobApplication(owner.getId(), "Calendar Co",
+                "Engineer", "Foshan", "Referral", ApplicationStatus.INTERVIEWING,
+                LocalDate.of(2026, 11, 1), null, null, "note",
+                "跟进 HR", LocalDate.of(2026, 12, 2)));
+        interviews.save(new Interview(application.getId(), 1, LocalDateTime.of(2026, 12, 5, 10, 30),
+                InterviewResult.PASSED, "问题", "复盘"));
+        applications.save(new JobApplication(other.getId(), "Other Co", "Analyst", "Guangzhou",
+                "Campus", ApplicationStatus.APPLIED, LocalDate.of(2026, 11, 2), null, null,
+                "other", "不要导出", LocalDate.of(2026, 12, 3)));
+
+        mvc.perform(get("/api/calendar").with(auth("calendar-owner")))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.parseMediaType("text/calendar")))
+                .andExpect(content().string(containsString("BEGIN:VCALENDAR")))
+                .andExpect(content().string(containsString("SUMMARY:跟进：Calendar Co - Engineer")))
+                .andExpect(content().string(containsString("DTSTART;VALUE=DATE:20261202")))
+                .andExpect(content().string(containsString("SUMMARY:面试：Calendar Co - Engineer（第 1 轮）")))
+                .andExpect(content().string(containsString("DTSTART:20261205T103000")))
+                .andExpect(content().string(not(containsString("Other Co"))));
+    }
+
+    @Test
+    void aiEndpointsReturnLocalSuggestionsWithoutApiKey() throws Exception {
+        User owner = createUser("ai-owner");
+        JobApplication application = saveApplication(owner, "Example Co", "Developer", ApplicationStatus.APPLIED);
+
+        mvc.perform(post("/api/ai/applications/{id}/interview-questions", application.getId())
+                        .with(auth("ai-owner")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.mode", is("local")))
+                .andExpect(jsonPath("$.company", is("Example Co")))
+                .andExpect(jsonPath("$.questions.length()", greaterThan(0)))
+                .andExpect(jsonPath("$.tips.length()", greaterThan(0)));
+
+        mvc.perform(post("/api/ai/applications/{id}/follow-up", application.getId())
+                        .with(auth("ai-owner")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.mode", is("local")))
+                .andExpect(jsonPath("$.action", is("跟进 HR，确认简历是否进入筛选")))
+                .andExpect(jsonPath("$.dueInDays", is(3)));
+    }
+
+    @Test
+    void aiReviewSummaryUsesLocalFallbackAndRespectsOwnership() throws Exception {
+        User owner = createUser("ai-review-owner");
+        createUser("ai-review-other");
+        JobApplication application = saveApplication(owner, "Example Co", "Developer",
+                ApplicationStatus.INTERVIEWING);
+        interviews.save(new Interview(application.getId(), 1, LocalDateTime.of(2026, 12, 5, 10, 30),
+                InterviewResult.PASSED, "介绍项目", "需要补充量化结果"));
+
+        mvc.perform(post("/api/ai/applications/{id}/review-summary", application.getId())
+                        .with(auth("ai-review-owner")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.mode", is("local")))
+                .andExpect(jsonPath("$.summary", is(not(""))))
+                .andExpect(jsonPath("$.strengths.length()", greaterThan(0)))
+                .andExpect(jsonPath("$.nextActions.length()", greaterThan(0)));
+
+        mvc.perform(post("/api/ai/applications/{id}/review-summary", application.getId())
+                        .with(auth("ai-review-other")))
+                .andExpect(status().isNotFound());
+        mvc.perform(post("/api/ai/applications/{id}/interview-questions", application.getId())
+                        .with(auth("ai-review-other")))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void aiRateLimitReturns429AfterTenRequestsPerMinute() throws Exception {
+        User owner = createUser("ai-rate-owner");
+        JobApplication application = saveApplication(owner, "Example Co", "Developer", ApplicationStatus.APPLIED);
+
+        for (int i = 0; i < 10; i++) {
+            mvc.perform(post("/api/ai/applications/{id}/follow-up", application.getId())
+                            .with(auth("ai-rate-owner")))
+                    .andExpect(status().isOk());
+        }
+        mvc.perform(post("/api/ai/applications/{id}/follow-up", application.getId())
+                        .with(auth("ai-rate-owner")))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.status", is(429)));
     }
 
     private User createUser(String username) {

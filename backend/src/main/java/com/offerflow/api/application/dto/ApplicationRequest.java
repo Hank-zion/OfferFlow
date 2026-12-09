@@ -16,5 +16,7 @@ public record ApplicationRequest(
         LocalDate appliedAt,
         @PositiveOrZero Integer salaryMin,
         @PositiveOrZero Integer salaryMax,
-        @Size(max = 2000) String note
+        @Size(max = 2000) String note,
+        @Size(max = 200) String nextAction,
+        LocalDate nextActionAt
 ) { }

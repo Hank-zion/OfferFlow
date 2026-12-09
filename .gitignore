@@ -16,6 +16,11 @@
 **/work/
 *.log
 
+# Embedded H2 database (local quick-start data)
+backend/data/
+**/*.mv.db
+**/*.trace.db
+
 # Local tool caches
 work/npm-cache/
 work/maven-repository/
