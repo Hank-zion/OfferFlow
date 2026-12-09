@@ -1,5 +1,8 @@
 # OfferFlow
 
+[![CI](https://github.com/Hank-zion/OfferFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/Hank-zion/OfferFlow/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 面向高校求职者的求职进度管理系统，帮助用户统一管理求职投递、跟踪招聘阶段、记录面试复盘，并通过数据统计了解求职进展。
 
 > **第一次使用？** 请先阅读[普通用户新手使用指南](outputs/OfferFlow-新手使用指南.md)，了解如何进入系统并完成求职记录管理。
